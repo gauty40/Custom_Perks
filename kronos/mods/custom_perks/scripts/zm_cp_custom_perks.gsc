@@ -72,6 +72,30 @@ autoexec cp_custom_perks_init()
     level thread cp_install_damage_hook();
     level thread cp_hud_snapshot_watch();
     level thread cp_hud_page_cycle();
+    level thread cp_mystery_perk_can_fix();
+}
+
+// Stock Mystery Perk cans build an unstable interaction prompt after the
+// player owns an eternal perk. Auto-use only that item in that state, before
+// the prompt is created. All other perk cans and players without eternal
+// perks retain the stock hold-to-pick-up behaviour.
+function cp_mystery_perk_can_fix()
+{
+    level endon( #"game_ended" );
+    while ( !isdefined( level.commonitem ) || !isdefined( level.commonitem.itemcallbacks )
+        || !isdefined( level.commonitem.itemcallbacks[ "perk" ] )
+        || !isdefined( level.commonitem.itemcallbacks[ "perk" ].funcs )
+        || !isdefined( level.commonitem.itemcallbacks[ "perk" ].funcs[ #"use" ] ) )
+    {
+        waitframe();
+    }
+    common_item::items_registeritemtypefunc( "perk", #"canautouse", &cp_mystery_perk_can_autouse );
+}
+
+function cp_mystery_perk_can_autouse( itembundle, item, autouse, allowswap )
+{
+    return isdefined( itembundle ) && itembundle.ref == "specialty_random"
+        && isdefined( self.perma_perks ) && self.perma_perks.size > 0;
 }
 function cp_register_damage_mod( fn, b_last, b_first )
 {
