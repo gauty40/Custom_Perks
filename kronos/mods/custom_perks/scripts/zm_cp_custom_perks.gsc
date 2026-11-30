@@ -76,9 +76,11 @@ autoexec cp_custom_perks_init()
 }
 
 // Stock Mystery Perk cans build an unstable interaction prompt after the
-// player owns an eternal perk. Auto-use only that item in that state, before
-// the prompt is created. All other perk cans and players without eternal
-// perks retain the stock hold-to-pick-up behaviour.
+// player owns an eternal perk. A player who already owns every available
+// perk must also take the stock auto-use path: give_random_new_perk's second
+// argument then promotes a random owned perk to eternal. Keeping that case
+// out of the interaction prompt avoids both the broken prompt and a pickup
+// that can disappear without visibly granting the eternal perk.
 function cp_mystery_perk_can_fix()
 {
     level endon( #"game_ended" );
@@ -89,13 +91,50 @@ function cp_mystery_perk_can_fix()
     {
         waitframe();
     }
+    level.cp_mystery_perk_stock_use = level.commonitem.itemcallbacks[ "perk" ].funcs[ #"use" ];
+    common_item::items_registeritemtypefunc( "perk", #"use", &cp_mystery_perk_use );
     common_item::items_registeritemtypefunc( "perk", #"canautouse", &cp_mystery_perk_can_autouse );
 }
 
 function cp_mystery_perk_can_autouse( itembundle, item, autouse, allowswap )
 {
-    return isdefined( itembundle ) && itembundle.ref == "specialty_random"
-        && isdefined( self.perma_perks ) && self.perma_perks.size > 0;
+    if ( !isdefined( itembundle ) || itembundle.ref != "specialty_random" ) return false;
+    if ( self zombie_perks::has_all_perks() )
+    {
+        // Remember the decision through the stock pickup callback. The stock
+        // function performs its own has_all_perks check later, which can be
+        // inconsistent for a frame while the expanded perk list is updating.
+        self.cp_mystery_force_eternal_until = gettime() + 2000;
+        return true;
+    }
+    return isdefined( self.perma_perks ) && self.perma_perks.size > 0;
+}
+
+function cp_mystery_perk_use( itembundle, item, autouse, droppeditemspawnoptions )
+{
+    self.cp_mystery_perma_before = isdefined( self.perma_perks ) ? self.perma_perks.size : 0;
+    self.cp_mystery_force_eternal = isdefined( itembundle ) && itembundle.ref == "specialty_random"
+        && gettime() <= ( self.cp_mystery_force_eternal_until ?? 0 );
+    self.cp_mystery_use_result = self [[ level.cp_mystery_perk_stock_use ]]( itembundle, item, autouse, droppeditemspawnoptions );
+
+    if ( self.cp_mystery_force_eternal
+        && ( isdefined( self.perma_perks ) ? self.perma_perks.size : 0 ) <= self.cp_mystery_perma_before )
+    {
+        self.cp_mystery_eternal_pool = [];
+        foreach ( cp_mystery_ref in self.perks_active ?? [] )
+        {
+            if ( !isdefined( cp_mystery_ref ) || cp_mystery_ref == "specialty_choice"
+                || self zombie_perks::has_permanent_perk( cp_mystery_ref ) ) continue;
+            self.cp_mystery_eternal_pool[ self.cp_mystery_eternal_pool.size ] = cp_mystery_ref;
+        }
+        if ( self.cp_mystery_eternal_pool.size > 0 )
+        {
+            self.cp_mystery_eternal_pick = self.cp_mystery_eternal_pool[ randomint( self.cp_mystery_eternal_pool.size ) ];
+            self zombie_perks::function_3c5c75cec72d90aa( self.cp_mystery_eternal_pick );
+        }
+    }
+    self.cp_mystery_force_eternal_until = 0;
+    return self.cp_mystery_use_result;
 }
 function cp_register_damage_mod( fn, b_last, b_first )
 {
@@ -3346,8 +3385,18 @@ function cp_send_hud_omnvars( refs, cherry_charge, hunter_charge, widow_charge )
         if ( !( self.cp_hud_data[ key ] === value ) && !arraycontains( self.cp_hud_dirty, key ) ) self.cp_hud_dirty[ self.cp_hud_dirty.size ] = key;
     }
     self.cp_hud_data = self.cp_hud_new;
-    self setclientomnvar("ui_br_objective_index", int(self.cp_banana_pct * 14 / 100) * 15 + int(self.cp_wolf_pct * 14 / 100));
-    self setclientomnvar( "ui_br_assassination_target", int( cherry_charge * 11 / 100 ) * 144 + int( hunter_charge * 11 / 100 ) * 12 + int( widow_charge * 11 / 100 ) );
+    self.cp_hud_cooldown_pack = int(self.cp_banana_pct * 14 / 100) * 15 + int(self.cp_wolf_pct * 14 / 100);
+    if ( !( self.cp_hud_sent_cooldown_pack === self.cp_hud_cooldown_pack ) )
+    {
+        self.cp_hud_sent_cooldown_pack = self.cp_hud_cooldown_pack;
+        self setclientomnvar( "ui_br_objective_index", self.cp_hud_cooldown_pack );
+    }
+    self.cp_hud_charge_pack = int( cherry_charge * 11 / 100 ) * 144 + int( hunter_charge * 11 / 100 ) * 12 + int( widow_charge * 11 / 100 );
+    if ( !( self.cp_hud_sent_charge_pack === self.cp_hud_charge_pack ) )
+    {
+        self.cp_hud_sent_charge_pack = self.cp_hud_charge_pack;
+        self setclientomnvar( "ui_br_assassination_target", self.cp_hud_charge_pack );
+    }
 }
 
 function cp_ref_is_perma( ref )
@@ -3365,7 +3414,11 @@ function cp_hud_page_cycle()
     level endon( #"game_ended" );
     while ( true )
     {
-        wait 0.05;
+        // This omnvar is a multiplexed HUD data channel. Twenty server-to-client
+        // updates per second per player can overflow the reliable command queue
+        // in co-op, especially while perk state is also changing. Five per
+        // second remains responsive while leaving ample command headroom.
+        wait 0.2;
         foreach ( player in level.players )
         {
             if ( !isdefined( player ) || !isdefined( player.cp_hud_data ) )
